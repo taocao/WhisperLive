@@ -242,6 +242,7 @@ html, body, #root {
 @keyframes spin { to { transform: rotate(360deg); } }
 
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); animation: blink 1s ease infinite; display: inline-block; }
+.dot--paused { background: var(--amber); animation: none; }
 @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
 
 /* Waveform */
@@ -279,7 +280,7 @@ html, body, #root {
 .right-panel {
   flex: 1;
   overflow-y: auto;
-  background: var(--bg);
+  background: #1F2D80;
   position: relative;
 }
 
@@ -295,38 +296,38 @@ html, body, #root {
 .transcript-toolbar {
   display: flex; align-items: center; justify-content: flex-end; gap: var(--sp-2);
   padding: var(--sp-2) var(--sp-3); position: sticky; top: 0;
-  background: var(--bg); z-index: 5; border-bottom: 1px solid var(--border);
+  background: #1F2D80; z-index: 5; border-bottom: 1px solid rgba(250, 235, 76, 0.15);
 }
 
 .seg-count {
   margin-right: auto;
   font-size: .6875rem;
-  color: var(--text-3);
+  color: rgba(250, 235, 76, 0.5);
   font-weight: 500;
 }
 
-/* Segment row */
+/* Segment row — high contrast subtitle: yellow #FAEB4C on navy #1F2D80 */
 .seg {
   display: flex; gap: var(--sp-3); padding: var(--sp-3) var(--sp-4);
   border-radius: var(--r-sm); transition: background 0.15s ease;
   border-left: 3px solid transparent;
 }
-.seg + .seg { border-top: 1px solid var(--border-lite); }
-.seg:hover { background: rgba(255, 255, 255, 0.02); }
+.seg + .seg { border-top: 1px solid rgba(250, 235, 76, 0.08); }
+.seg:hover { background: rgba(250, 235, 76, 0.06); }
 
-.seg-time { font-family: var(--mono); font-size: .6875rem; color: var(--cyan); padding-top: 2px; flex-shrink: 0; width: 40px; }
+.seg-time { font-family: var(--mono); font-size: .6875rem; color: rgba(250, 235, 76, 0.6); padding-top: 2px; flex-shrink: 0; width: 40px; }
 .seg-body { flex: 1; min-width: 0; }
-.seg-text { font-size: .9375rem; color: var(--text-1); line-height: 1.55; }
+.seg-text { font-size: .9375rem; color: #FAEB4C; line-height: 1.55; }
 
 /* In-progress segment */
-.seg--inprogress { opacity: 0.65; }
-.seg--inprogress .seg-text { font-style: italic; }
-.seg--inprogress .seg-time { color: var(--amber); }
+.seg--inprogress { opacity: 0.7; }
+.seg--inprogress .seg-text { font-style: italic; color: rgba(250, 235, 76, 0.75); }
+.seg--inprogress .seg-time { color: rgba(250, 235, 76, 0.4); }
 
 /* Active segment during playback */
-.seg--active { background: var(--blue-dim); border-left-color: var(--blue); }
-.seg--active .seg-text { font-weight: 500; }
-.seg--past { opacity: 0.55; }
+.seg--active { background: rgba(250, 235, 76, 0.12); border-left-color: #FAEB4C; }
+.seg--active .seg-text { font-weight: 500; color: #FAEB4C; }
+.seg--past { opacity: 0.5; }
 .seg--past:hover { opacity: 0.8; }
 
 /* ── Error ─────────────────────────────────────────────────────────── */

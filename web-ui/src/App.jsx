@@ -5,11 +5,13 @@
  *   Browser mic → float32 PCM → WebSocket → WhisperLive server
  *   Server segments ← WebSocket ← UI renders instantly
  *
- * Zero-lag design:
+ * Key design decisions:
  *   - Mic + waveform start IMMEDIATELY on click
  *   - Audio BEFORE server ready is DISCARDED (no buffering = no backlog)
- *   - MediaRecorder + timer start only when server sends SERVER_READY
- *   - Server segments rendered directly (no client-side dedup)
+ *   - MediaRecorder + timer start only at SERVER_READY
+ *   - STOPPING phase: keeps WS open to drain remaining server segments
+ *   - PAUSED phase: pauses audio streaming + MediaRecorder, resumes on click
+ *   - Audio saved as webm/opus (best quality/size ratio; better than MP3)
  */
 
 import { useState, useRef, useEffect, useCallback } from 'react'
@@ -23,18 +25,37 @@ const fmtTime = (s) => {
 const fmtTimestamp = (s) => {
   const h = Math.floor(s / 3600); const m = Math.floor((s % 3600) / 60)
   const sec = Math.floor(s % 60); const ms = Math.floor((s % 1) * 1000)
-  return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(sec).padStart(2,'0')}.${String(ms).padStart(3,'0')}`
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}.${String(ms).padStart(3, '0')}`
 }
 const fmtDate = (iso) => new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 
-const S = { IDLE: 'idle', RECORDING: 'recording', PLAYBACK: 'playback' }
-const MODELS = ['tiny','tiny.en','base','base.en','small','small.en','medium','medium.en','large-v2','large-v3']
+const S = { IDLE: 'idle', RECORDING: 'recording', PAUSED: 'paused', STOPPING: 'stopping', PLAYBACK: 'playback' }
+const MODELS = ['tiny', 'tiny.en', 'base', 'base.en', 'small', 'small.en', 'medium', 'medium.en', 'large-v2', 'large-v3']
+const LANGUAGES = [
+  ['auto', 'Auto Detect'],
+  ['en', 'English'],
+  ['zh', '中文 Chinese'],
+  ['ja', '日本語 Japanese'],
+  ['ko', '한국어 Korean'],
+  ['es', 'Español'],
+  ['fr', 'Français'],
+  ['de', 'Deutsch'],
+  ['pt', 'Português'],
+  ['ru', 'Русский'],
+  ['ar', 'العربية'],
+  ['hi', 'हिन्दी Hindi'],
+  ['it', 'Italiano'],
+  ['nl', 'Nederlands'],
+  ['tr', 'Türkçe'],
+  ['vi', 'Tiếng Việt'],
+  ['th', 'ไทย'],
+]
 
 // ════════════════════════════════════════════════════════════════════
 export default function App() {
   // ── State ─────────────────────────────────────────────────────────
   const [phase, setPhase] = useState(S.IDLE)
-  const [segments, setSegments] = useState([])       // live transcript from server
+  const [segments, setSegments] = useState([])
   const [elapsed, setElapsed] = useState(0)
   const [error, setError] = useState(null)
   const [statusMsg, setStatusMsg] = useState('')
@@ -42,7 +63,7 @@ export default function App() {
   const [host, setHost] = useState('localhost')
   const [port, setPort] = useState('9090')
   const [model, setModel] = useState('small')
-  const [language, setLanguage] = useState('en')
+  const [language, setLanguage] = useState('auto')
 
   // Playback
   const [playbackData, setPlaybackData] = useState(null)
@@ -65,12 +86,13 @@ export default function App() {
   const transcriptEndRef = useRef(null)
   const elapsedRef = useRef(0)
   const activeSegRef = useRef(null)
-  // (no pending buffer — audio before SERVER_READY is dropped to avoid backlog)
   const wsReadyRef = useRef(false)
-  const completedSegsRef = useRef([])   // accumulated completed segments
+  const pausedRef = useRef(false)
+  const completedSegsRef = useRef([])
   const phaseRef = useRef(S.IDLE)
+  const drainResolveRef = useRef(null)  // resolves when server finishes draining
+  const drainTimerRef = useRef(null)
 
-  // Keep the phaseRef in sync so callbacks can read it
   useEffect(() => { phaseRef.current = phase }, [phase])
 
   // ── History ───────────────────────────────────────────────────────
@@ -79,7 +101,7 @@ export default function App() {
     try { setHistoryList(await listRecordings()) } catch (e) { console.error('[db]', e) }
   }, [])
 
-  // Auto-scroll transcript
+  // Auto-scroll
   useEffect(() => { transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth' }) }, [segments])
 
   // ── Waveform ──────────────────────────────────────────────────────
@@ -99,16 +121,55 @@ export default function App() {
     draw()
   }, [])
 
-  // ── Start recording (ZERO LAG) ────────────────────────────────────
+  // ── Segment handler (used by both recording + drain) ──────────────
+  const handleSegments = useCallback((serverSegs) => {
+    const newCompleted = serverSegs.filter(s => s.completed)
+    const inProgress = serverSegs.filter(s => !s.completed)
+
+    if (newCompleted.length > 0) {
+      const existing = completedSegsRef.current
+      for (const seg of newCompleted) {
+        const startF = parseFloat(seg.start)
+        const alreadyExists = existing.some(e => Math.abs(e.startTime - startF) < 0.05 && e.text === seg.text.trim())
+        if (!alreadyExists) {
+          existing.push({
+            id: `c-${startF}-${existing.length}`,
+            text: seg.text.trim(),
+            startTime: startF,
+            endTime: parseFloat(seg.end),
+            completed: true,
+          })
+        }
+      }
+      existing.sort((a, b) => a.startTime - b.startTime)
+      completedSegsRef.current = existing
+    }
+
+    const display = [...completedSegsRef.current]
+    if (inProgress.length > 0) {
+      const last = inProgress[inProgress.length - 1]
+      if (last.text && last.text.trim()) {
+        display.push({
+          id: 'live', text: last.text.trim(),
+          startTime: parseFloat(last.start), endTime: parseFloat(last.end),
+          completed: false,
+        })
+      }
+    }
+    setSegments(display)
+  }, [])
+
+  // ── Start recording ───────────────────────────────────────────────
   const startRecording = useCallback(async () => {
     setError(null)
     setSegments([])
     setStatusMsg('')
     completedSegsRef.current = []
     wsReadyRef.current = false
+    pausedRef.current = false
     uidRef.current = crypto.randomUUID()
 
-    // ── 1. Start mic + waveform IMMEDIATELY ─────────────────────────
+    // 1. Start mic + waveform IMMEDIATELY
     let stream
     try {
       stream = await navigator.mediaDevices.getUserMedia({
@@ -120,18 +181,18 @@ export default function App() {
       return
     }
     streamRef.current = stream
-    setPhase(S.RECORDING) // show recording UI immediately
+    setPhase(S.RECORDING)
 
     const actx = new AudioContext({ sampleRate: 16000 }); audioCtxRef.current = actx
     const source = actx.createMediaStreamSource(stream)
     const analyser = actx.createAnalyser(); analyser.fftSize = 256; analyser.smoothingTimeConstant = 0.8
     source.connect(analyser); analyserRef.current = analyser
 
-    // ScriptProcessor → stream PCM to server ONLY after SERVER_READY
-    // Audio before server ready is DROPPED (not buffered) to avoid backlog
+    // ScriptProcessor → stream PCM only when ready and not paused
     const scriptNode = actx.createScriptProcessor(4096, 1, 1)
     scriptNode.onaudioprocess = (e) => {
-      if (!wsReadyRef.current) return  // drop audio — server not ready yet
+      if (!wsReadyRef.current) return
+      if (pausedRef.current) return
       if (wsRef.current?.readyState !== WebSocket.OPEN) return
       const pcm = new Float32Array(e.inputBuffer.getChannelData(0))
       wsRef.current.send(pcm.buffer)
@@ -139,11 +200,9 @@ export default function App() {
     source.connect(scriptNode); scriptNode.connect(actx.destination)
     scriptNodeRef.current = scriptNode
 
-    // NOTE: MediaRecorder + timer are started later in onServerReady(),
-    // so the saved recording matches the transcript exactly.
     drawWave()
 
-    // ── 2. Connect WebSocket IN PARALLEL ────────────────────────────
+    // 2. Connect WebSocket
     const wsUrl = `ws://${host}:${port}`
     setStatusMsg('Connecting…')
     const ws = new WebSocket(wsUrl)
@@ -151,7 +210,9 @@ export default function App() {
 
     ws.onopen = () => {
       ws.send(JSON.stringify({
-        uid: uidRef.current, language: language || null, task: 'transcribe',
+        uid: uidRef.current,
+        language: language === 'auto' ? null : (language || null),
+        task: 'transcribe',
         model, use_vad: true, send_last_n_segments: 10,
         no_speech_thresh: 0.45, clip_audio: false, same_output_threshold: 10,
       }))
@@ -172,10 +233,12 @@ export default function App() {
           wsReadyRef.current = true
           setStatusMsg(`Connected — ${msg.backend || 'faster_whisper'}`)
 
-          // ── NOW start MediaRecorder + timer (synced with transcript) ──
+          // Start MediaRecorder + timer (synced with transcript)
           const recStream = streamRef.current
           if (recStream) {
-            const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/mp4'
+            const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+              ? 'audio/webm;codecs=opus'
+              : MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/mp4'
             const fr = new MediaRecorder(recStream, { mimeType })
             fullRecorderRef.current = fr; fullChunksRef.current = []
             fr.ondataavailable = (ev) => { if (ev.data.size > 0) fullChunksRef.current.push(ev.data) }
@@ -185,103 +248,117 @@ export default function App() {
           timerRef.current = setInterval(() => { setElapsed(t => t + 1); elapsedRef.current += 1 }, 1000)
           return
         }
-        if (msg.message === 'DISCONNECT') { setStatusMsg('Server disconnected'); return }
+        if (msg.message === 'DISCONNECT') {
+          setStatusMsg('Server disconnected')
+          // If we're draining, resolve immediately
+          if (drainResolveRef.current) { drainResolveRef.current(); drainResolveRef.current = null }
+          return
+        }
         if (msg.language) {
           setStatusMsg(`Lang: ${msg.language} (${(msg.language_prob * 100).toFixed(0)}%)`)
           return
         }
 
-        // ── REAL-TIME SEGMENTS ─────────────────────────────────────
-        // Server sends the last N segments. The last one may be in-progress (completed=false).
-        // We accumulate completed segments and always show the latest in-progress one.
+        // Segments
         if (msg.segments && msg.segments.length > 0) {
-          const serverSegs = msg.segments
+          handleSegments(msg.segments)
 
-          // Separate completed and in-progress
-          const newCompleted = serverSegs.filter(s => s.completed)
-          const inProgress = serverSegs.filter(s => !s.completed)
-
-          // Merge new completed segments into our accumulated list
-          if (newCompleted.length > 0) {
-            const existing = completedSegsRef.current
-            for (const seg of newCompleted) {
-              const startF = parseFloat(seg.start)
-              const alreadyExists = existing.some(e => Math.abs(e.startTime - startF) < 0.05 && e.text === seg.text.trim())
-              if (!alreadyExists) {
-                existing.push({
-                  id: `c-${startF}-${existing.length}`,
-                  text: seg.text.trim(),
-                  startTime: startF,
-                  endTime: parseFloat(seg.end),
-                  completed: true,
-                })
-              }
-            }
-            existing.sort((a, b) => a.startTime - b.startTime)
-            completedSegsRef.current = existing
+          // During STOPPING/drain: each new segment resets the drain timeout
+          // (the server is still processing, keep waiting)
+          if (phaseRef.current === S.STOPPING && drainResolveRef.current) {
+            clearTimeout(drainTimerRef.current)
+            drainTimerRef.current = setTimeout(() => {
+              if (drainResolveRef.current) { drainResolveRef.current(); drainResolveRef.current = null }
+            }, 3000)  // 3s of silence = server done
           }
-
-          // Build display: all completed + in-progress at the end
-          const display = [...completedSegsRef.current]
-          if (inProgress.length > 0) {
-            const last = inProgress[inProgress.length - 1]
-            if (last.text && last.text.trim()) {
-              display.push({
-                id: 'live',
-                text: last.text.trim(),
-                startTime: parseFloat(last.start),
-                endTime: parseFloat(last.end),
-                completed: false,
-              })
-            }
-          }
-          setSegments(display)
         }
       } catch (e) {
         console.error('[ws] parse error', e)
       }
     }
 
-    ws.onerror = () => {
-      setError(`Cannot connect to ${wsUrl} — is the server running?`)
-    }
+    ws.onerror = () => { setError(`Cannot connect to ${wsUrl} — is the server running?`) }
 
     ws.onclose = () => {
       wsReadyRef.current = false
-      if (phaseRef.current === S.RECORDING) {
+      // If draining, resolve
+      if (drainResolveRef.current) { drainResolveRef.current(); drainResolveRef.current = null }
+      if (phaseRef.current === S.RECORDING || phaseRef.current === S.PAUSED) {
         setStatusMsg('Server disconnected')
       }
     }
-  }, [host, port, model, language, drawWave])
+  }, [host, port, model, language, drawWave, handleSegments])
 
-  // ── Stop recording ────────────────────────────────────────────────
+  // ── Pause / Resume ────────────────────────────────────────────────
+  const togglePause = useCallback(() => {
+    if (phase === S.RECORDING) {
+      // PAUSE
+      pausedRef.current = true
+      clearInterval(timerRef.current)
+      cancelAnimationFrame(rafRef.current)
+      if (fullRecorderRef.current?.state === 'recording') fullRecorderRef.current.pause()
+      setPhase(S.PAUSED)
+    } else if (phase === S.PAUSED) {
+      // RESUME
+      pausedRef.current = false
+      if (fullRecorderRef.current?.state === 'paused') fullRecorderRef.current.resume()
+      timerRef.current = setInterval(() => { setElapsed(t => t + 1); elapsedRef.current += 1 }, 1000)
+      drawWave()
+      setPhase(S.RECORDING)
+    }
+  }, [phase, drawWave])
+
+  // ── Stop recording (with drain) ───────────────────────────────────
   const stopRecording = useCallback(async () => {
+    // 1. Stop sending new audio immediately
     clearInterval(timerRef.current)
     cancelAnimationFrame(rafRef.current)
+    pausedRef.current = true  // stop ScriptProcessor from sending
 
     if (scriptNodeRef.current) { scriptNodeRef.current.disconnect(); scriptNodeRef.current = null }
 
-    // Send END_OF_AUDIO
+    // 2. Show STOPPING state + send END_OF_AUDIO
+    setPhase(S.STOPPING)
+    setStatusMsg('Waiting for final transcription…')
+
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(new TextEncoder().encode('END_OF_AUDIO'))
-      setTimeout(() => { wsRef.current?.close(); wsRef.current = null }, 500)
+
+      // 3. Wait for server to finish draining (max 15s, resets on each new segment)
+      await new Promise((resolve) => {
+        drainResolveRef.current = resolve
+        drainTimerRef.current = setTimeout(() => {
+          if (drainResolveRef.current) { drainResolveRef.current(); drainResolveRef.current = null }
+        }, 3000)  // initial 3s timeout, resets when segments arrive
+
+        // Hard max timeout
+        setTimeout(() => {
+          if (drainResolveRef.current) { drainResolveRef.current(); drainResolveRef.current = null }
+        }, 15000)
+      })
+
+      // Close WS after drain
+      wsRef.current?.close()
+      wsRef.current = null
     }
 
-    // Stop full recorder
+    // 4. Stop MediaRecorder
     const fullBlob = await new Promise((resolve) => {
       const fr = fullRecorderRef.current
-      if (!fr || fr.state !== 'recording') { resolve(null); return }
+      if (!fr || (fr.state !== 'recording' && fr.state !== 'paused')) { resolve(null); return }
       fr.onstop = () => { resolve(new Blob(fullChunksRef.current, { type: fr.mimeType })); fullChunksRef.current = [] }
       fr.stop()
     })
 
+    // 5. Clean up
     streamRef.current?.getTracks().forEach(t => t.stop())
     if (audioCtxRef.current?.state !== 'closed') { audioCtxRef.current?.close(); audioCtxRef.current = null }
+    clearTimeout(drainTimerRef.current)
 
     setPhase(S.IDLE)
     setStatusMsg('')
 
-    // Save to history
+    // 6. Save to history
     if (fullBlob?.size > 0) {
       const finalSegs = completedSegsRef.current.map(s => ({ ...s }))
       saveRecording({
@@ -292,10 +369,14 @@ export default function App() {
     }
   }, [language, refreshHistory])
 
+  // ── Button handlers ───────────────────────────────────────────────
   const onMicClick = useCallback(() => {
-    if (phase === S.RECORDING) return stopRecording()
     if (phase === S.IDLE) return startRecording()
-  }, [phase, stopRecording, startRecording])
+  }, [phase, startRecording])
+
+  const onStopClick = useCallback(() => {
+    if (phase === S.RECORDING || phase === S.PAUSED) return stopRecording()
+  }, [phase, stopRecording])
 
   // ── Playback ──────────────────────────────────────────────────────
   const openPlayback = useCallback(async (id) => {
@@ -310,12 +391,24 @@ export default function App() {
     setPlaybackData(null); setPhase(S.IDLE); setIsPlaying(false)
   }, [playbackData])
 
+  const downloadAudio = useCallback(async (id) => {
+    const rec = await getRecording(id)
+    if (!rec || !rec.audioBlob) return
+    const ext = rec.mimeType?.includes('webm') ? 'webm' : rec.mimeType?.includes('mp4') ? 'mp4' : 'audio'
+    const url = URL.createObjectURL(rec.audioBlob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `recording-${new Date(rec.date).toISOString().slice(0, 16).replace(/[T:]/g, '-')}.${ext}`
+    a.click()
+    URL.revokeObjectURL(url)
+  }, [])
+
   const handleDelete = useCallback(async (id) => {
     await deleteRecording(id); refreshHistory()
     if (playbackData?.id === id) closePlayback()
   }, [refreshHistory, playbackData, closePlayback])
 
-  // Smooth playback time via rAF
+  // Smooth playback time
   const pbRaf = useRef(null)
   useEffect(() => {
     const el = audioElRef.current; if (!el) return
@@ -330,6 +423,7 @@ export default function App() {
 
   // ── Derived ───────────────────────────────────────────────────────
   const activeSegs = phase === S.PLAYBACK ? (playbackData?.segments || []) : segments
+  const isActive = phase === S.RECORDING || phase === S.PAUSED || phase === S.STOPPING
 
   const copyAll = useCallback(() => {
     navigator.clipboard.writeText(activeSegs.map(s => `[${fmtTime(s.startTime)}] ${s.text}`).join('\n'))
@@ -366,10 +460,10 @@ export default function App() {
           <div className="config-card">
             <div className="config-title">Server Connection</div>
             <div className="config-grid">
-              <div className="config-field"><label>Host</label><input type="text" value={host} onChange={e => setHost(e.target.value)} disabled={phase === S.RECORDING} placeholder="localhost" /></div>
-              <div className="config-field"><label>Port</label><input type="text" value={port} onChange={e => setPort(e.target.value)} disabled={phase === S.RECORDING} placeholder="9090" /></div>
-              <div className="config-field"><label>Model</label><select value={model} onChange={e => setModel(e.target.value)} disabled={phase === S.RECORDING}>{MODELS.map(m => <option key={m} value={m}>{m}</option>)}</select></div>
-              <div className="config-field"><label>Language</label><input type="text" value={language} onChange={e => setLanguage(e.target.value)} disabled={phase === S.RECORDING} placeholder="en, zh, ja…" /></div>
+              <div className="config-field"><label>Host</label><input type="text" value={host} onChange={e => setHost(e.target.value)} disabled={isActive} placeholder="localhost" /></div>
+              <div className="config-field"><label>Port</label><input type="text" value={port} onChange={e => setPort(e.target.value)} disabled={isActive} placeholder="9090" /></div>
+              <div className="config-field"><label>Model</label><select value={model} onChange={e => setModel(e.target.value)} disabled={isActive}>{MODELS.map(m => <option key={m} value={m}>{m}</option>)}</select></div>
+              <div className="config-field"><label>Language</label><select value={language} onChange={e => setLanguage(e.target.value)} disabled={isActive}>{LANGUAGES.map(([code, name]) => <option key={code} value={code}>{name}</option>)}</select></div>
             </div>
           </div>
 
@@ -378,7 +472,10 @@ export default function App() {
 
             {phase === S.PLAYBACK ? (
               <>
-                <button className="btn btn-sm" onClick={closePlayback} style={{ alignSelf: 'flex-start', marginBottom: 8 }}>← Back</button>
+                <div style={{ display: 'flex', gap: 8, alignSelf: 'flex-start', marginBottom: 8 }}>
+                  <button className="btn btn-sm" onClick={closePlayback}>← Back</button>
+                  <button className="btn btn-sm" onClick={() => downloadAudio(playbackData?.id)}>💾 Download</button>
+                </div>
                 <audio ref={audioElRef} src={playbackData?.audioUrl} preload="auto" />
                 <div className="playback-row">
                   <button className="mic-btn mic-btn--ready mic-btn--sm" onClick={() => { const el = audioElRef.current; el && (isPlaying ? el.pause() : el.play()) }}>{isPlaying ? '⏸' : '▶️'}</button>
@@ -390,19 +487,43 @@ export default function App() {
             ) : (
               <>
                 <div className="rec-row">
-                  <button className={`mic-btn mic-btn--${phase} mic-btn--sm`} onClick={onMicClick}>
-                    {phase === S.RECORDING ? '⏹' : '🎙️'}
-                  </button>
+                  {/* Main mic/record button */}
+                  {phase === S.IDLE ? (
+                    <button className="mic-btn mic-btn--idle mic-btn--sm" onClick={onMicClick}>🎙️</button>
+                  ) : phase === S.STOPPING ? (
+                    <button className="mic-btn mic-btn--loading mic-btn--sm" disabled>⏳</button>
+                  ) : (
+                    /* RECORDING or PAUSED: show pause/resume + stop buttons */
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <button
+                        className={`mic-btn mic-btn--sm ${phase === S.PAUSED ? 'mic-btn--idle' : 'mic-btn--recording'}`}
+                        onClick={togglePause}
+                        title={phase === S.PAUSED ? 'Resume' : 'Pause'}
+                      >
+                        {phase === S.PAUSED ? '▶️' : '⏸'}
+                      </button>
+                      <button
+                        className="mic-btn mic-btn--sm"
+                        style={{ background: '#64748b', color: '#fff' }}
+                        onClick={onStopClick}
+                        title="Stop"
+                      >
+                        ⏹
+                      </button>
+                    </div>
+                  )}
                   <div className="rec-info">
                     <div className="rec-status">
                       {phase === S.IDLE && 'Click to start recording'}
                       {phase === S.RECORDING && <><span className="dot" />Recording</>}
+                      {phase === S.PAUSED && <><span className="dot dot--paused" />Paused</>}
+                      {phase === S.STOPPING && 'Finalizing transcript…'}
                     </div>
-                    {phase === S.RECORDING && <div className="timer">{fmtTime(elapsed)}</div>}
-                    {statusMsg && phase === S.RECORDING && <div className="status-detail">{statusMsg}</div>}
+                    {isActive && <div className="timer">{fmtTime(elapsed)}</div>}
+                    {statusMsg && isActive && <div className="status-detail">{statusMsg}</div>}
                   </div>
                 </div>
-                {phase === S.RECORDING && (
+                {(phase === S.RECORDING) && (
                   <div className="waveform"><canvas ref={canvasRef} width={280} height={40} /></div>
                 )}
               </>
@@ -422,6 +543,7 @@ export default function App() {
                       <div className="history-item-date">{fmtDate(rec.date)}</div>
                       <div className="history-item-meta">{fmtTime(rec.duration)} · {rec.segmentCount} segments</div>
                     </div>
+                    <button className="btn-icon btn-icon--sm" onClick={() => downloadAudio(rec.id)} title="Download audio">💾</button>
                     <button className="btn-icon btn-icon--sm" onClick={() => handleDelete(rec.id)} title="Delete">🗑️</button>
                   </div>
                 ))}
@@ -446,12 +568,12 @@ export default function App() {
                 {phase !== S.PLAYBACK && <button className="btn-icon btn-icon--sm" onClick={() => { setSegments([]); completedSegsRef.current = [] }} title="Clear">🗑️</button>}
               </div>
               {activeSegs.map((seg, i) => {
-                const isActive = phase === S.PLAYBACK && playbackTime >= seg.startTime && playbackTime < seg.endTime
+                const isActiveSeg = phase === S.PLAYBACK && playbackTime >= seg.startTime && playbackTime < seg.endTime
                 const isPast = phase === S.PLAYBACK && playbackTime >= seg.endTime
                 return (
                   <div key={seg.id || i}
-                    className={`seg ${isActive ? 'seg--active' : ''} ${isPast ? 'seg--past' : ''} ${!seg.completed ? 'seg--inprogress' : ''}`}
-                    ref={isActive ? activeSegRef : undefined}
+                    className={`seg ${isActiveSeg ? 'seg--active' : ''} ${isPast ? 'seg--past' : ''} ${!seg.completed ? 'seg--inprogress' : ''}`}
+                    ref={isActiveSeg ? activeSegRef : undefined}
                     onClick={phase === S.PLAYBACK ? () => { if (audioElRef.current) audioElRef.current.currentTime = seg.startTime } : undefined}
                     style={phase === S.PLAYBACK ? { cursor: 'pointer' } : undefined}
                   >
